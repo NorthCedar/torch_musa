@@ -287,3 +287,40 @@ def test_double_quantile_sort_order(n, descending):
     ref, order = torch.sort(x, stable=True, dim=0, descending=descending)
     assert torch.equal(idx.cpu(), order)
     assert torch.equal(y.cpu().view(torch.long), ref.view(torch.long))
+
+
+@pytest.mark.parametrize("width", [1, 31, 32, 33, 64, 129])
+def test_segmented_add_runs(width):
+    torch.manual_seed(73)
+    idx = torch.repeat_interleave(torch.arange(6), torch.tensor([1, 16, 17, 7, 257, 8]))
+    idx = idx[torch.randperm(idx.numel())]
+    idx[::2] -= 6
+    x = torch.randn(idx.numel(), width)
+    a = torch.randn(6, width)
+    ref = a.double().index_add(0, idx % 6, x.double()).float()
+    dst, keys, values = a.musa(), idx.musa(), x.musa()
+    with deterministic():
+        results = [dst.index_put((keys,), values, accumulate=True).cpu() for _ in range(5)]
+    assert all(torch.equal(y, results[0]) for y in results)
+    torch.testing.assert_close(results[0], ref, atol=2e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("p", [0.125, 0.25, 0.6])
+def test_dense_packed_dropout(p):
+    torch.manual_seed(123)
+    xs = [torch.randn(1, 2, n, 64, dtype=torch.bfloat16) for n in (128, 1024, 1024)]
+    grad = torch.randn_like(xs[0])
+    inputs = [x.musa().requires_grad_() for x in xs]
+    start = torch.musa.get_rng_state().clone()
+    with sdpa_kernel(SDPBackend.MATH):
+        y = scaled_dot_product_attention(*inputs, dropout_p=p)
+        got = (y, *torch.autograd.grad(y, inputs, grad.musa()))
+    end = torch.musa.get_rng_state().clone()
+    torch.musa.set_rng_state(start)
+    keep = torch.nn.functional.dropout(torch.ones(2, 128, 1024, device="musa"), p)
+    assert torch.equal(end, torch.musa.get_rng_state())
+    q, k, v = [x.float().requires_grad_() for x in xs]
+    ref = (((q @ k.transpose(-1, -2)) / 8).softmax(-1) * keep.cpu()) @ v
+    expected = (ref, *torch.autograd.grad(ref, (q, k, v), grad.float()))
+    for actual, target in zip(got, expected):
+        torch.testing.assert_close(actual.float().cpu(), target, atol=.002, rtol=.025)
