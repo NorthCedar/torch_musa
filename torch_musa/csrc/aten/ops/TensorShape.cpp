@@ -258,8 +258,8 @@ static bool TrySegmentedAdd(
   }
   const auto rows = dst.size(0);
   const auto n = index->numel();
-  at::_assert_async(index->max() < rows);
-  at::_assert_async(index->min() >= -rows);
+  at::_assert_async(index->max().lt(rows));
+  at::_assert_async(index->min().ge(-rows));
   auto keys = index->remainder(rows).contiguous();
   auto range = at::arange(n, keys.options());
   auto sorted = at::empty_like(keys);
