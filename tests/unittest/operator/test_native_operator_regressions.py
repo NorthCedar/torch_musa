@@ -93,3 +93,37 @@ def test_strict_deterministic_reductions():
         for _ in range(8):
             assert torch.equal(torch.bincount(ids, weights), counts)
             assert torch.equal(base.index_add(0, ids, weights), expected)
+
+
+def test_fp64_scalar_clip():
+    delta = 2.0**-40
+    inf = float("inf")
+    nan = float("nan")
+    data = torch.tensor(
+        [-inf, -1.0, -0.0, 0.0, 1.0, 1.0 + 2 * delta, inf, nan],
+        dtype=torch.double,
+    ).repeat(3, 1).t()
+
+    def compare(got, ref):
+        got = got.cpu()
+        torch.testing.assert_close(got, ref, rtol=0, atol=0, equal_nan=True)
+        valid = ~ref.isnan()
+        assert torch.equal(got[valid].view(torch.long), ref[valid].view(torch.long))
+
+    for lo, hi in [
+        (-0.0, 1.0 + delta), (1.0 + delta, None), (None, -0.0),
+        (2.0, -1.0), (nan, 1.0), (0.0, nan),
+    ]:
+        x = data.musa()
+        ref = data.clamp(lo, hi)
+        compare(x.clamp(lo, hi), ref)
+        out = torch.empty_like(x)
+        torch.clamp(x, lo, hi, out=out)
+        compare(out, ref)
+        compare(x.clamp_(lo, hi), ref)
+
+    x = data.musa()
+    compare(x.clamp_min(-0.0), data.clamp_min(-0.0))
+    compare(x.clamp_max(1.0 + delta), data.clamp_max(1.0 + delta))
+    shape = (1,) * 15 + data.shape
+    compare(x.view(shape).clamp(-1., 1.), data.view(shape).clamp(-1., 1.))

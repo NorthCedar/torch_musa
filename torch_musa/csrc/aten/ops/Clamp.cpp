@@ -1,3 +1,4 @@
+#include <limits>
 #include <ATen/ExpandUtils.h>
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/native/BinaryOps.h>
@@ -11,8 +12,6 @@
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/result_type_native.h>
 #include <ATen/ops/where_native.h>
-#include <ATen/ops/where.h>
-#include <cmath>
 #endif
 
 #include <ATen/TensorIterator.h>
@@ -66,15 +65,20 @@ void ClampScalarCall(
   const auto t_type = self.scalar_type();
   switch (t_type) {
     case ScalarType::Double: {
-      if ((has_min && std::isnan(min->toDouble())) ||
-          (has_max && std::isnan(max->toDouble()))) {
-        out.fill_(std::numeric_limits<double>::quiet_NaN());
-        break;
+      constexpr double inf = std::numeric_limits<double>::infinity();
+      const double lower = has_min ? min->toDouble() : -inf;
+      const double upper = has_max ? max->toDouble() : inf;
+      // muDNN 5.3 tensor descriptors hold at most ten dimensions.
+      if (self.dim() > 10) {
+        auto flat = self.reshape({-1});
+        auto dst = out.is_contiguous() ? out.view({-1}) : at::empty_like(flat);
+        CallCLIP(op_name, dst, flat, lower, upper);
+        if (!out.is_contiguous()) {
+          out.copy_(dst.view(self.sizes()));
+        }
+      } else {
+        CallCLIP(op_name, out, self, lower, upper);
       }
-      const auto flat = self.reshape({-1});
-      auto result = has_min ? at::where(flat.lt(*min), *min, flat) : flat;
-      if (has_max) result = at::where(result.gt(*max), *max, result);
-      out.copy_(result.view(self.sizes()));
       break;
     }
     case ScalarType::Float:
