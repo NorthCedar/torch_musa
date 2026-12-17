@@ -11,12 +11,21 @@ index be1c323..04e6da7 100644
  #include <ATen/ops/_scaled_dot_product_attention_math_native.h>
  #include <ATen/ops/_scaled_dot_product_efficient_attention.h>
  #include <ATen/ops/_scaled_dot_product_flash_attention.h>
-@@ -751,6 +753,47 @@ Tensor scaled_dot_product_attention(
+@@ -751,6 +753,56 @@ Tensor scaled_dot_product_attention(
    }
    const auto query_device_type = query_.device().type();
    const auto backend = static_cast<SDPBackend>(choice_int);
 +
 +  if (query_device_type == DeviceType::PrivateUse1) {
++    // Use composite Math for safe softmax, unequal widths and framework RNG.
++    if (at::globalContext().userEnabledMathSDP() && !query_.is_nested() &&
++        !key.is_nested() && !value.is_nested() &&
++        (dropout_p > 0.0 || query_.size(-1) != value.size(-1) ||
++         (query_.scalar_type() == at::kFloat && attn_mask_.has_value()))) {
++      auto mask = convert_boolean_attn_mask(attn_mask_, query_.dtype());
++      return std::get<0>(at::_scaled_dot_product_attention_math(
++          query_, key, value, mask, dropout_p, is_causal, std::nullopt, scale, enable_gqa));
++    }
 +    switch (backend) {
 +      case SDPBackend::flash_attention: {
 +        if (query_.is_nested() || key.is_nested() || value.is_nested()) {
@@ -59,7 +68,7 @@ index be1c323..04e6da7 100644
    auto attn_mask = convert_boolean_attn_mask(attn_mask_, query_.dtype());
    switch (backend) {
      case SDPBackend::cudnn_attention: {
-@@ -761,6 +804,7 @@ Tensor scaled_dot_product_attention(
+@@ -761,6 +813,7 @@ Tensor scaled_dot_product_attention(
      }
      case SDPBackend::flash_attention: {
        if(query_device_type == DeviceType::CUDA ||
