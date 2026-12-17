@@ -203,3 +203,29 @@ def test_dense_tiled_recompute_tail():
     for actual, target in zip(got, expected):
         torch.testing.assert_close(actual.float().cpu(), target.float().cpu(),
                                    atol=0.02, rtol=0.025)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64])
+def test_strict_integer_bincount(dtype):
+    with deterministic():
+        for n, bins, minimum in [
+            (0, 1, 5),
+            (137, 11, 0),
+            (32769, 7, 65536),
+            (65536, 1, 8),
+            (65536, 127, 256),
+        ]:
+            data = torch.randint(bins, (2 * n,), dtype=dtype)
+            ids = data.musa()[::2]
+            ref = torch.bincount(data[::2], minlength=minimum)
+            for _ in range(3):
+                out = torch.bincount(ids, minlength=minimum)
+                assert out.dtype == torch.long and out.device == ids.device
+                assert torch.equal(out.cpu(), ref)
+
+
+def test_strict_integer_bincount_invalid():
+    with deterministic():
+        for ids, minimum in [([1, -1], 0), ([1], -1), ([2**63 - 1], 0)]:
+            with pytest.raises(RuntimeError):
+                torch.bincount(torch.tensor(ids, device="musa"), minlength=minimum)
