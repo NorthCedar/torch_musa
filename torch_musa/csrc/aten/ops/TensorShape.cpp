@@ -1,3 +1,8 @@
+#include <ATen/musa/cub.h>
+#include <ATen/ops/_assert_async.h>
+#include <ATen/ops/arange.h>
+#include <ATen/ops/empty_like.h>
+#include "torch_musa/csrc/aten/mudnn/Handle.h"
 #include <ATen/Config.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/NamedTensorUtils.h>
@@ -235,6 +240,43 @@ Tensor IndexSelect(const Tensor& self, int64_t dim, const Tensor& index) {
   return out;
 }
 
+// A single packed row index needs no general advanced-index linearization.
+static bool TrySegmentedAdd(
+    Tensor& dst,
+    const torch::List<c10::optional<Tensor>>& indices,
+    const Tensor& values) {
+  if (indices.size() != 1 || dst.dim() != 2 || values.dim() != 2 ||
+      !dst.is_contiguous() || !values.is_contiguous() || !dst.numel() ||
+      dst.size(1) != values.size(1) || dst.size(1) > INT32_MAX) {
+    return false;
+  }
+  const auto index = indices.get(0);
+  if (!index || index->dim() != 1 || index->scalar_type() != kLong ||
+      index->device() != dst.device() || index->numel() != values.size(0) ||
+      !index->numel() || index->numel() > INT32_MAX) {
+    return false;
+  }
+  const auto rows = dst.size(0);
+  const auto n = index->numel();
+  at::_assert_async(index->max() < rows);
+  at::_assert_async(index->min() >= -rows);
+  auto keys = index->remainder(rows).contiguous();
+  auto range = at::arange(n, keys.options());
+  auto sorted = at::empty_like(keys);
+  auto order = at::empty_like(keys);
+  at::musa::cub::radix_sort_pairs(
+      keys.const_data_ptr<int64_t>(), sorted.mutable_data_ptr<int64_t>(),
+      range.const_data_ptr<int64_t>(), order.mutable_data_ptr<int64_t>(),
+      n, false, 0, at::musa::cub::get_num_bits(rows));
+  TORCH_CHECK(
+      mudnnSegmentedAddFloat(
+          at::GetMudnnHandle(), sorted.const_data_ptr<int64_t>(),
+          order.const_data_ptr<int64_t>(), values.const_data_ptr<float>(),
+          dst.mutable_data_ptr<float>(), n, dst.size(1), rows) == MUDNN_STATUS_SUCCESS,
+      "muDNN segmented add failed");
+  return true;
+}
+
 Tensor& IndexPut(
     Tensor& self,
     const torch::List<c10::optional<Tensor>>& indices,
@@ -273,6 +315,16 @@ Tensor& IndexPut(
     if (index.has_value()) {
       at::assert_no_overlap(self, *index);
     }
+  }
+
+  if (accumulate && self.scalar_type() == kFloat &&
+      at::globalContext().deterministicAlgorithms()) {
+    TORCH_CHECK(value_.device() == self.device(), "values must be on destination device");
+    TORCH_CHECK(value_.scalar_type() == self.scalar_type(), "source and destination dtype must match");
+    if (!unsafe && TrySegmentedAdd(self, indices, value_)) return self;
+    at::native::index_put_with_sort_stub(
+        self.device().type(), self, indices, value_, true, unsafe);
+    return self;
   }
 
   // for device check and broadcast, we use tensor_iterator to warp input
