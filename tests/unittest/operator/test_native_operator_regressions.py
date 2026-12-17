@@ -255,3 +255,35 @@ def test_bf16_math_value_width(d, e, strided):
         )
         assert saved.dtype == torch.bfloat16
         assert saved.shape == (2, 3, 17, 35)
+
+
+@pytest.mark.parametrize("op", [torch.quantile, torch.nanquantile])
+@pytest.mark.parametrize("mode", ["linear", "midpoint", "lower", "higher", "nearest"])
+def test_double_quantile_ranks(op, mode):
+    nan = float("nan")
+    rows = torch.tensor(
+        [[3., 1., 4., 2.], [nan, 1., 2., nan], [nan] * 4],
+        dtype=torch.double,
+    )
+
+    def run(device):
+        x = rows.to(device).T.requires_grad_()
+        q = torch.tensor([0., 0., 0.5, 0., 1.], dtype=x.dtype, device=device)[::2]
+        y = op(x, q, dim=0, keepdim=True, interpolation=mode)
+        dy = torch.arange(y.numel(), dtype=x.dtype).reshape_as(y).to(device)
+        return y.cpu(), torch.autograd.grad(y, x, dy)[0].cpu()
+
+    torch.testing.assert_close(run("musa"), run("cpu"), equal_nan=True, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("n", [1, 17, 256, 2048, 2049])
+@pytest.mark.parametrize("descending", [True, False])
+def test_double_quantile_sort_order(n, descending):
+    # Ties must map gradients to the same input positions on both sort paths.
+    x = (torch.arange(n * 2).reshape(n, 2) % 7).double()
+    x[::9, 0] = float("nan")
+    x[::11, 1] = -0.
+    y, idx = torch.sort(x.musa(), dim=0, descending=descending)
+    ref, order = torch.sort(x, stable=True, dim=0, descending=descending)
+    assert torch.equal(idx.cpu(), order)
+    assert torch.equal(y.cpu().view(torch.long), ref.view(torch.long))
