@@ -229,3 +229,29 @@ def test_strict_integer_bincount_invalid():
         for ids, minimum in [([1, -1], 0), ([1], -1), ([2**63 - 1], 0)]:
             with pytest.raises(RuntimeError):
                 torch.bincount(torch.tensor(ids, device="musa"), minlength=minimum)
+
+
+@pytest.mark.parametrize("d,e", [(64, 32), (64, 80), (128, 256)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_bf16_math_value_width(d, e, strided):
+    def sample(length, width):
+        x = torch.randn(2, 3, length, width, dtype=torch.bfloat16)
+        return x.transpose(1, 2).contiguous().transpose(1, 2) if strided else x
+
+    q, k, v, grad = sample(17, d), sample(35, d), sample(35, e), sample(17, e)
+    xs = [x.musa().requires_grad_() for x in (q, k, v)]
+    with sdpa_kernel(SDPBackend.MATH):
+        y = scaled_dot_product_attention(*xs)
+        got = (y, *torch.autograd.grad(y, xs, grad.musa()))
+    a, b, c = [x.float().requires_grad_() for x in (q, k, v)]
+    ref = ((a @ b.transpose(-1, -2)) * (d ** -0.5)).softmax(-1) @ c
+    expected = (ref, *torch.autograd.grad(ref, (a, b, c), grad.float()))
+    for actual, target in zip(got, expected):
+        assert actual.dtype == torch.bfloat16
+        torch.testing.assert_close(actual.float().cpu(), target, atol=0.02, rtol=0.025)
+    with torch.no_grad():
+        _, saved, _ = torch.ops.aten._scaled_dot_product_attention_math_musa(
+            *xs, None, 0.0, False
+        )
+        assert saved.dtype == torch.bfloat16
+        assert saved.shape == (2, 3, 17, 35)

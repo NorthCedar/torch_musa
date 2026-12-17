@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <c10/util/env.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -437,7 +438,20 @@ std::tuple<Tensor, Tensor, Tensor> MuDNNMathSDPAFwd(
   const c10::musa::MUSAGuard device_guard(_query.device());
 
   MathCheckTensorShapes(_query, _key, _value);
-  if (DenseMath(_query, _key, _value, attn_mask, dropout_p > 0)) {
+  // Native Math keeps BF16 probabilities and uses the original V width.
+  // Preserve the tiled Dense path for larger score matrices.
+  static const bool recompute =
+      c10::utils::check_env("TORCH_MUSA_SDPA_RECOMPUTE").value_or(false);
+  const int64_t native_limit = recompute ? (1 << 24) : (1 << 25);
+  const bool native_bf16 =
+      _query.dim() == 4 && _query.scalar_type() == kBFloat16 &&
+      _key.scalar_type() == kBFloat16 && _value.scalar_type() == kBFloat16 &&
+      !attn_mask && !is_causal && !scale && dropout_p == 0 &&
+      ((_query.size(3) == 64 && (_value.size(3) == 32 || _value.size(3) == 80)) ||
+       (_query.size(3) == 128 && _value.size(3) == 256)) &&
+      _key.size(2) > 0 &&
+      _query.numel() / _query.size(3) <= native_limit / _key.size(2);
+  if (!native_bf16 && DenseMath(_query, _key, _value, attn_mask, dropout_p > 0)) {
     TORCH_CHECK(!is_causal || !attn_mask, "Cannot combine causal and explicit masks");
     TORCH_CHECK(dropout_p >= 0 && dropout_p <= 1, "Invalid dropout probability");
     DenseShape a(_query, _key, _value, scale);
@@ -532,7 +546,7 @@ std::tuple<Tensor, Tensor, Tensor> MuDNNMathSDPAFwd(
       sdpa.SetComputeMode(
           musa::GetMatmulComputeModeFromCtx(query.scalar_type())),
       "SetComputeMode");
-  CHECK_MUDNN_STATUS(sdpa.SetEmbedDim(H_q * E_v), "SetEmbedDim");
+  CHECK_MUDNN_STATUS(sdpa.SetEmbedDim(H_q * E), "SetEmbedDim");
   CHECK_MUDNN_STATUS(sdpa.SetHeadsNum(H_q), "SetHeadsNum");
   CHECK_MUDNN_STATUS(sdpa.SetMaskMode(IsPadMask(mask_type)), "SetMaskMode");
 
@@ -581,7 +595,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> MuDNNMathSDPABwd(
     std::optional<double> scale) {
   const c10::musa::MUSAGuard device_guard(_query.device());
   MathCheckTensorShapes(_query, _key, _value);
-  if (DenseMath(_query, _key, _value, attn_mask, _dropout_mask.numel() > 0)) {
+  // Dense saves FP32 probabilities (also for an empty recompute placeholder).
+  // Follow the forward format even when autograd materializes an empty mask.
+  if (_attn_weights.scalar_type() != kBFloat16 &&
+      DenseMath(_query, _key, _value, attn_mask, _dropout_mask.numel() > 0)) {
     DenseShape a(_query, _key, _value, scale);
     a.configure(_query, attn_mask, is_causal);
     TORCH_CHECK(_grad_output.sizes() == a.output &&
@@ -677,7 +694,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> MuDNNMathSDPABwd(
 
   const auto S = key.size(2);
 
-  const auto E_v = value.size(3);
+  const auto E = query.size(3);
 
   const auto mask_type = ParseMaskType(attn_mask, is_causal, N, H_q, L, S);
 
@@ -685,7 +702,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> MuDNNMathSDPABwd(
       sdpa.SetComputeMode(
           musa::GetMatmulComputeModeFromCtx(query.scalar_type())),
       "SetComputeMode");
-  CHECK_MUDNN_STATUS(sdpa.SetEmbedDim(H_q * E_v), "SetEmbedDim");
+  CHECK_MUDNN_STATUS(sdpa.SetEmbedDim(H_q * E), "SetEmbedDim");
   CHECK_MUDNN_STATUS(sdpa.SetHeadsNum(H_q), "SetHeadsNum");
   CHECK_MUDNN_STATUS(sdpa.SetTraining(true), "SetTraining");
   MaybeSetScale(sdpa, scale);
