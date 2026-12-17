@@ -15,7 +15,6 @@
 #include <ATen/ops/empty_cpu_dispatch.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/ones.h>
-#include <ATen/ops/dropout.h>
 #include <ATen/ops/sum_musa_dispatch.h>
 #endif
 
@@ -330,7 +329,7 @@ void UnpackRNGStateToMUDNN(
   }
 }
 
-// Match the ATen selector. Keep larger score matrices on composite Math.
+// Match the ATen selector. The device kernel supports up to 4096 keys.
 bool DenseMath(
     const Tensor& q, const Tensor& k, const Tensor& v,
     const std::optional<Tensor>& mask, bool dropout) {
@@ -338,11 +337,11 @@ bool DenseMath(
   return (dropout || q.size(-1) != v.size(-1) || (type == kFloat && mask)) &&
       (type == kFloat || type == kHalf || type == kBFloat16) &&
       q.device() == k.device() && q.device() == v.device() &&
-      q.numel() && k.numel() && v.numel() && k.size(-2) <= 1024 &&
+      q.numel() && k.numel() && v.numel() && k.size(-2) <= 4096 &&
       q.sizes().slice(0, q.dim() - 2) == k.sizes().slice(0, k.dim() - 2) &&
       k.sizes().slice(0, k.dim() - 1) == v.sizes().slice(0, v.dim() - 1) &&
       q.size(-1) == k.size(-1) &&
-      q.numel() / q.size(-1) <= (1 << 20) / k.size(-2) &&
+      q.numel() / q.size(-1) <= (INT_MAX - 128) / k.size(-2) &&
       std::max({q.numel(), k.numel(), v.numel()}) <= INT_MAX - 128 &&
       q.numel() / q.size(-1) <= (INT_MAX - 128) / v.size(-1);
 }
@@ -373,6 +372,57 @@ struct DenseShape {
     scores.back() = s;
     output.back() = e;
   }
+  mudnnDenseSDPAConfig cfg{};
+  Tensor maskStorage;
+  int64_t count() const { return int64_t(batch) * l * s; }
+  bool tiled() const { return cfg.tileBatch < batch; }
+
+  void configure(const Tensor& q, const std::optional<Tensor>& mask, bool causal) {
+    cfg.batch = batch;
+    cfg.heads = q.size(-3);
+    cfg.l = l;
+    cfg.s = s;
+    cfg.d = d;
+    cfg.e = e;
+    cfg.scale = factor;
+    cfg.causal = causal;
+    // Limit each score tile to 64 MiB or a single head, whichever is larger.
+    cfg.tileBatch = std::min(batch, std::max(1, (1 << 24) / l / s));
+    if (!mask || !mask->defined()) return;
+    TORCH_CHECK(mask->device() == q.device(), "Mask device mismatch");
+    maskStorage = mask->scalar_type() == kBool ? *mask : mask->to(kFloat);
+    auto view = maskStorage.expand(scores);
+    for (int i = 0; i < view.dim(); ++i)
+      cfg.strides[4 - view.dim() + i] = view.stride(i);
+    if (maskStorage.scalar_type() == kBool)
+      cfg.valid = maskStorage.data_ptr<bool>();
+    else
+      cfg.bias = maskStorage.data_ptr<float>();
+    cfg.fullGradient = mask->requires_grad();
+  }
+
+  // Same reservation as NativeDropout on packed FP32 probabilities.
+  void reserve(double p, Tensor& state) {
+    cfg.replay = state.data_ptr<uint8_t>();
+    cfg.dropout = p;
+    if (p == 1.) return;
+    auto props = getCurrentDeviceProperties();
+    int64_t blocks = std::min<int64_t>((count() + 127) / 128,
+        props->multiProcessorCount * (props->maxThreadsPerMultiProcessor / 128));
+    int64_t increment = ((count() - 1) / (128 * blocks * 8) + 1) * 8;
+    auto gen = get_generator_or_default<MUSAGeneratorImpl>(
+        std::nullopt, musa::detail::getDefaultMUSAGenerator());
+    std::lock_guard<std::mutex> lock(gen->mutex_);
+    auto rng = gen->philox_musa_state(increment);
+    if (rng.captured_) {
+      cfg.deviceSeed = reinterpret_cast<const uint64_t*>(rng.seed_.ptr);
+      cfg.deviceOffset = reinterpret_cast<const uint64_t*>(rng.offset_.ptr);
+      cfg.intraOffset = rng.offset_intragraph_;
+    } else {
+      cfg.seed = rng.seed_.val;
+      cfg.offset = rng.offset_.val;
+    }
+  }
 };
 } // namespace
 
@@ -391,39 +441,29 @@ std::tuple<Tensor, Tensor, Tensor> MuDNNMathSDPAFwd(
     TORCH_CHECK(!is_causal || !attn_mask, "Cannot combine causal and explicit masks");
     TORCH_CHECK(dropout_p >= 0 && dropout_p <= 1, "Invalid dropout probability");
     DenseShape a(_query, _key, _value, scale);
-    auto q = PackedFloat(_query);
-    auto k = PackedFloat(_key);
+    a.configure(_query, attn_mask, is_causal);
+    a.cfg.bf16QK = !a.tiled() && _query.scalar_type() == kBFloat16 &&
+        _key.scalar_type() == kBFloat16 && a.d % 8 == 0;
+    auto q = a.cfg.bf16QK ? _query.contiguous() : PackedFloat(_query);
+    auto k = a.cfg.bf16QK ? _key.contiguous() : PackedFloat(_key);
     auto v = PackedFloat(_value);
-    auto prob = at::empty(a.scores, q.options());
-    auto out = at::empty(a.output, q.options());
-    Tensor bias, valid, scratch;
-    if (attn_mask) {
-      TORCH_CHECK(attn_mask->device() == q.device(), "Mask device mismatch");
-      auto expanded = attn_mask->expand(a.scores);
-      if (expanded.scalar_type() == kBool)
-        valid = expanded.contiguous();
-      else
-        bias = PackedFloat(expanded);
-    }
-    // Preserve framework Philox consumption and replay the same multipliers
-    // in backward. muDNN applies them during the row reduction.
-    auto keep = at::empty({0}, q.options());
+    auto prob = a.tiled() ? at::empty({a.cfg.tileBatch, a.l, a.s}, v.options())
+                          : at::empty(a.scores, v.options());
+    auto out = at::empty(a.output, v.options());
+    auto keep = at::empty({dropout_p > 0 ? a.count() + 4 : 0}, v.options().dtype(kByte));
+    Tensor scratch;
     if (dropout_p > 0) {
-      keep = at::dropout(at::ones({a.batch, a.l, a.s}, q.options()),
-                         dropout_p, true).view(a.scores);
       scratch = at::empty_like(prob);
+      a.reserve(dropout_p, keep);
     }
-    auto workspace = at::empty({0}, q.options().dtype(kByte));
+    auto workspace = at::empty({0}, v.options().dtype(kByte));
     TORCH_CHECK(mudnnDenseSDPAForward(
-        at::GetMudnnHandle(), DenseWorkspace, &workspace,
-        a.batch, a.l, a.s, a.d, a.e, a.factor,
-        q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
-        bias.defined() ? bias.data_ptr<float>() : nullptr,
-        valid.defined() ? valid.data_ptr<bool>() : nullptr, is_causal,
-        keep.numel() ? keep.data_ptr<float>() : nullptr,
+        at::GetMudnnHandle(), DenseWorkspace, &workspace, &a.cfg,
+        q.data_ptr(), k.data_ptr(), v.data_ptr<float>(),
         scratch.defined() ? scratch.data_ptr<float>() : nullptr,
         prob.data_ptr<float>(), out.data_ptr<float>()) == MUDNN_STATUS_SUCCESS,
         "muDNN dense attention forward failed");
+    if (a.tiled()) prob = at::empty({0}, v.options());
     return {out.to(_query.scalar_type()), prob, keep};
   }
   const auto no_batch = (_query.dim() == 3);
@@ -543,9 +583,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> MuDNNMathSDPABwd(
   MathCheckTensorShapes(_query, _key, _value);
   if (DenseMath(_query, _key, _value, attn_mask, _dropout_mask.numel() > 0)) {
     DenseShape a(_query, _key, _value, scale);
+    a.configure(_query, attn_mask, is_causal);
     TORCH_CHECK(_grad_output.sizes() == a.output &&
-        _attn_weights.sizes() == a.scores &&
-        (!_dropout_mask.numel() || _dropout_mask.sizes() == a.scores) &&
+        (a.tiled() ? !_attn_weights.numel() : _attn_weights.sizes() == a.scores) &&
+        (!_dropout_mask.numel() || _dropout_mask.numel() == a.count() + 4) &&
         _grad_output.device() == _query.device() &&
         _attn_weights.device() == _query.device() &&
         _dropout_mask.device() == _query.device(), "Invalid saved SDPA tensors");
@@ -553,26 +594,30 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> MuDNNMathSDPABwd(
     auto k = PackedFloat(_key);
     auto v = PackedFloat(_value);
     auto grad = PackedFloat(_grad_output);
-    auto prob = _attn_weights.contiguous();
+    auto prob = a.tiled() ? at::empty({a.cfg.tileBatch, a.l, a.s}, q.options())
+                          : _attn_weights.contiguous();
     auto keep = _dropout_mask.contiguous();
     auto dq = at::empty_like(q);
     auto dk = at::empty_like(k);
     auto dv = at::empty_like(v);
-    auto ds = at::empty_like(prob);
-    auto scratch = keep.numel() ? at::empty_like(prob) : Tensor();
+    if (keep.numel()) a.cfg.replay = keep.data_ptr<uint8_t>();
+    auto ds = a.cfg.fullGradient ? at::empty(a.scores, q.options()) : at::empty_like(prob);
     auto workspace = at::empty({0}, q.options().dtype(kByte));
     TORCH_CHECK(mudnnDenseSDPABackward(
         at::GetMudnnHandle(), DenseWorkspace, &workspace,
-        a.batch, a.l, a.s, a.d, a.e, a.factor,
+        &a.cfg,
         q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
-        prob.data_ptr<float>(), keep.numel() ? keep.data_ptr<float>() : nullptr,
-        grad.data_ptr<float>(), scratch.defined() ? scratch.data_ptr<float>() : nullptr,
+        prob.data_ptr<float>(),
+        grad.data_ptr<float>(),
         ds.data_ptr<float>(), dq.data_ptr<float>(), dk.data_ptr<float>(),
         dv.data_ptr<float>()) == MUDNN_STATUS_SUCCESS,
         "muDNN dense attention backward failed");
+    // Release conversion buffers and score scratch before dtype conversion.
+    prob = workspace = q = k = v = grad = Tensor();
     Tensor dm;
     if (attn_mask && attn_mask->requires_grad())
       dm = ds.sum_to_size(attn_mask->sizes()).to(attn_mask->scalar_type());
+    ds = Tensor();
     return {dq.to(_query.scalar_type()), dk.to(_key.scalar_type()),
             dv.to(_value.scalar_type()), dm};
   }

@@ -129,7 +129,7 @@ def test_fp64_scalar_clip():
     compare(x.view(shape).clamp(-1., 1.), data.view(shape).clamp(-1., 1.))
 
 
-@pytest.mark.parametrize("s", [31, 257, 512, 1024, 1025])
+@pytest.mark.parametrize("s", [31, 257, 512, 1024, 1025, 2048, 4096, 4097])
 @pytest.mark.parametrize("dropout", [0., 0.25])
 def test_dense_math_broadcast_gradient(s, dropout):
     # Include the last supported key length and the composite fallback.
@@ -160,3 +160,46 @@ def test_dense_math_broadcast_gradient(s, dropout):
     expected = (ref, *torch.autograd.grad(ref, (q, k, v, bias), grad))
     for actual, target in zip(got, expected):
         torch.testing.assert_close(actual.cpu(), target, atol=2e-5, rtol=2e-4)
+
+
+@pytest.mark.parametrize("p", [0.1, 0.25, 1.0])
+def test_dense_dropout_replay_bytes(p):
+    q = torch.randn(1, 3, 7, 64, device="musa", dtype=torch.bfloat16)
+    k = torch.randn(1, 3, 37, 64, device="musa", dtype=torch.bfloat16)
+    v = k[..., :32]
+    state = torch.musa.get_rng_state().clone()
+    _, _, replay = torch.ops.aten._scaled_dot_product_attention_math_musa(
+        q, k, v, None, p, False
+    )
+    end = torch.musa.get_rng_state().clone()
+    torch.musa.set_rng_state(state)
+    ref = torch.nn.functional.dropout(torch.ones(3, 7, 37, device="musa"), p)
+    assert torch.equal(end, torch.musa.get_rng_state())
+    assert replay.dtype == torch.uint8 and replay.numel() == ref.numel() + 4
+    assert torch.equal(replay[4:].cpu().bool(), ref.cpu().flatten().bool())
+    scale = replay[:4].cpu().view(torch.float32).item()
+    assert scale == pytest.approx(0. if p == 1 else 1. / (1 - p))
+
+
+def test_dense_tiled_recompute_tail():
+    # Four heads fit the tile. The fifth exercises partial tiles and mask offsets.
+    q, k, v, grad = [
+        torch.randn(1, 5, 2048, d, device="musa", dtype=torch.bfloat16)
+        for d in (64, 64, 32, 32)
+    ]
+    mask = torch.randn(1, 5, 1, 2048, device="musa")
+    xs = [x.requires_grad_() for x in (q, k, v, mask)]
+    start = torch.musa.get_rng_state().clone()
+    ref, _ = torch.ops.aten._scaled_dot_product_attention_math(*xs, 0.25, False)
+    expected = (ref, *torch.autograd.grad(ref, xs, grad))
+    end = torch.musa.get_rng_state().clone()
+    torch.musa.set_rng_state(start)
+    y, saved, _ = torch.ops.aten._scaled_dot_product_attention_math_musa(
+        *xs, 0.25, False
+    )
+    assert saved.numel() == 0
+    got = (y, *torch.autograd.grad(y, xs, grad))
+    assert torch.equal(end, torch.musa.get_rng_state())
+    for actual, target in zip(got, expected):
+        torch.testing.assert_close(actual.float().cpu(), target.float().cpu(),
+                                   atol=0.02, rtol=0.025)
