@@ -11,6 +11,8 @@
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/result_type_native.h>
 #include <ATen/ops/where_native.h>
+#include <ATen/ops/where.h>
+#include <cmath>
 #endif
 
 #include <ATen/TensorIterator.h>
@@ -63,6 +65,18 @@ void ClampScalarCall(
   }
   const auto t_type = self.scalar_type();
   switch (t_type) {
+    case ScalarType::Double: {
+      if ((has_min && std::isnan(min->toDouble())) ||
+          (has_max && std::isnan(max->toDouble()))) {
+        out.fill_(std::numeric_limits<double>::quiet_NaN());
+        break;
+      }
+      const auto flat = self.reshape({-1});
+      auto result = has_min ? at::where(flat.lt(*min), *min, flat) : flat;
+      if (has_max) result = at::where(result.gt(*max), *max, result);
+      out.copy_(result.view(self.sizes()));
+      break;
+    }
     case ScalarType::Float:
     case ScalarType::Half:
     case ScalarType::BFloat16: {

@@ -275,6 +275,15 @@ Tensor& IndexPut(
     }
   }
 
+  if (accumulate && self.scalar_type() == kFloat &&
+      at::globalContext().deterministicAlgorithms()) {
+    TORCH_CHECK(value_.device() == self.device(), "values must be on destination device");
+    TORCH_CHECK(value_.scalar_type() == self.scalar_type(), "source and destination dtype must match");
+    at::native::index_put_with_sort_stub(
+        self.device().type(), self, indices, value_, true, unsafe);
+    return self;
+  }
+
   // for device check and broadcast, we use tensor_iterator to warp input
   // tensors here.
   auto info = at::native::make_info(self, indices);

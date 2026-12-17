@@ -1,0 +1,19 @@
+--- a/aten/src/ATen/autocast_mode.cpp
++++ b/aten/src/ATen/autocast_mode.cpp
+@@ -1,3 +1,5 @@
++#include <c10/core/GradMode.h>
++#include <c10/core/InferenceMode.h>
+ #include <ATen/autocast_mode.h>
+
+ #include <mutex>
+@@ -124,7 +126,9 @@
+     bool can_try_cache = (to_type == get_lower_precision_fp_from_device_type(device_type) &&
+                          arg.scalar_type() == at::kFloat && arg.requires_grad() &&
+                          arg.is_leaf() && !arg.is_view() && cache_enabled &&
+-                         !at::caching::is_cached_tensor(arg));
++                         !at::caching::is_cached_tensor(arg) &&
++                         (device_type != c10::DeviceType::PrivateUse1 ||
++                          (c10::GradMode::is_enabled() && !c10::InferenceMode::is_enabled())));
+
+     if (can_try_cache) {
+       const std::lock_guard<std::mutex> lock(cached_casts_mutex);
