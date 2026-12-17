@@ -127,3 +127,36 @@ def test_fp64_scalar_clip():
     compare(x.clamp_max(1.0 + delta), data.clamp_max(1.0 + delta))
     shape = (1,) * 15 + data.shape
     compare(x.view(shape).clamp(-1., 1.), data.view(shape).clamp(-1., 1.))
+
+
+@pytest.mark.parametrize("s", [31, 257, 512, 1024, 1025])
+@pytest.mark.parametrize("dropout", [0., 0.25])
+def test_dense_math_broadcast_gradient(s, dropout):
+    # Include the last supported key length and the composite fallback.
+    q, k, v, bias, grad = [
+        torch.randn(shape)
+        for shape in ((2, 2, 7, 33), (2, 2, s, 33), (2, 2, s, 19),
+                      (1, 1, 7, s), (2, 2, 7, 19))
+    ]
+    bias[..., 0, :] = -torch.inf
+    xs = [x.musa().requires_grad_() for x in (q, k, v, bias)]
+    start = torch.musa.get_rng_state().clone()
+    with sdpa_kernel(SDPBackend.MATH):
+        y = scaled_dot_product_attention(*xs[:3], attn_mask=xs[3],
+                                         dropout_p=dropout, scale=0.17)
+        got = (y, *torch.autograd.grad(y, xs, grad.musa()))
+    end = torch.musa.get_rng_state().clone()
+    torch.musa.set_rng_state(start)
+    keep = torch.nn.functional.dropout(
+        torch.ones(4, 7, s, device="musa"), dropout, True
+    ).cpu().view(2, 2, 7, s)
+    assert torch.equal(end, torch.musa.get_rng_state())
+    for x in (q, k, v, bias):
+        x.requires_grad_()
+    logits = (q @ k.transpose(-1, -2)) * 0.17 + bias
+    empty = logits.isneginf().all(-1, keepdim=True)
+    prob = logits.masked_fill(empty, 0).softmax(-1).masked_fill(empty, 0)
+    ref = (prob * keep) @ v
+    expected = (ref, *torch.autograd.grad(ref, (q, k, v, bias), grad))
+    for actual, target in zip(got, expected):
+        torch.testing.assert_close(actual.cpu(), target, atol=2e-5, rtol=2e-4)

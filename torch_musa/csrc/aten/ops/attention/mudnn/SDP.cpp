@@ -1,4 +1,7 @@
 #include <ATen/ExpandUtils.h>
+#include <algorithm>
+#include <climits>
+#include <cmath>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -12,6 +15,7 @@
 #include <ATen/ops/empty_cpu_dispatch.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/ones.h>
+#include <ATen/ops/dropout.h>
 #include <ATen/ops/sum_musa_dispatch.h>
 #endif
 
@@ -326,11 +330,52 @@ void UnpackRNGStateToMUDNN(
   }
 }
 
-} // anonymous namespace
+// Match the ATen selector. Keep larger score matrices on composite Math.
+bool DenseMath(
+    const Tensor& q, const Tensor& k, const Tensor& v,
+    const std::optional<Tensor>& mask, bool dropout) {
+  const auto type = q.scalar_type();
+  return (dropout || q.size(-1) != v.size(-1) || (type == kFloat && mask)) &&
+      (type == kFloat || type == kHalf || type == kBFloat16) &&
+      q.device() == k.device() && q.device() == v.device() &&
+      q.numel() && k.numel() && v.numel() && k.size(-2) <= 1024 &&
+      q.sizes().slice(0, q.dim() - 2) == k.sizes().slice(0, k.dim() - 2) &&
+      k.sizes().slice(0, k.dim() - 1) == v.sizes().slice(0, v.dim() - 1) &&
+      q.size(-1) == k.size(-1) &&
+      q.numel() / q.size(-1) <= (1 << 20) / k.size(-2) &&
+      std::max({q.numel(), k.numel(), v.numel()}) <= INT_MAX - 128 &&
+      q.numel() / q.size(-1) <= (INT_MAX - 128) / v.size(-1);
+}
 
-// query shape: [N, H_q, L, E]
-// key   shape: [N, H, S, E]
-// value shape: [N, H, S, E_v]
+Tensor PackedFloat(const Tensor& x) {
+  return x.to(kFloat).contiguous();
+}
+
+void* DenseWorkspace(void* context, size_t bytes) {
+  auto& buffer = *static_cast<Tensor*>(context);
+  if (bytes > INT64_MAX) return nullptr;
+  if (buffer.nbytes() < bytes)
+    buffer.resize_({static_cast<int64_t>(bytes)});
+  return buffer.data_ptr();
+}
+
+struct DenseShape {
+  int batch, l, s, d, e;
+  float factor;
+  DimVector scores, output;
+
+  DenseShape(const Tensor& q, const Tensor& k, const Tensor& v,
+             std::optional<double> scale)
+      : batch(q.numel() / q.size(-1) / q.size(-2)),
+        l(q.size(-2)), s(k.size(-2)), d(q.size(-1)), e(v.size(-1)),
+        factor(scale.value_or(1. / std::sqrt(d))),
+        scores(q.sizes()), output(q.sizes()) {
+    scores.back() = s;
+    output.back() = e;
+  }
+};
+} // namespace
+
 std::tuple<Tensor, Tensor, Tensor> MuDNNMathSDPAFwd(
     const Tensor& _query,
     const Tensor& _key,
@@ -342,6 +387,45 @@ std::tuple<Tensor, Tensor, Tensor> MuDNNMathSDPAFwd(
   const c10::musa::MUSAGuard device_guard(_query.device());
 
   MathCheckTensorShapes(_query, _key, _value);
+  if (DenseMath(_query, _key, _value, attn_mask, dropout_p > 0)) {
+    TORCH_CHECK(!is_causal || !attn_mask, "Cannot combine causal and explicit masks");
+    TORCH_CHECK(dropout_p >= 0 && dropout_p <= 1, "Invalid dropout probability");
+    DenseShape a(_query, _key, _value, scale);
+    auto q = PackedFloat(_query);
+    auto k = PackedFloat(_key);
+    auto v = PackedFloat(_value);
+    auto prob = at::empty(a.scores, q.options());
+    auto out = at::empty(a.output, q.options());
+    Tensor bias, valid, scratch;
+    if (attn_mask) {
+      TORCH_CHECK(attn_mask->device() == q.device(), "Mask device mismatch");
+      auto expanded = attn_mask->expand(a.scores);
+      if (expanded.scalar_type() == kBool)
+        valid = expanded.contiguous();
+      else
+        bias = PackedFloat(expanded);
+    }
+    // Preserve framework Philox consumption and replay the same multipliers
+    // in backward. muDNN applies them during the row reduction.
+    auto keep = at::empty({0}, q.options());
+    if (dropout_p > 0) {
+      keep = at::dropout(at::ones({a.batch, a.l, a.s}, q.options()),
+                         dropout_p, true).view(a.scores);
+      scratch = at::empty_like(prob);
+    }
+    auto workspace = at::empty({0}, q.options().dtype(kByte));
+    TORCH_CHECK(mudnnDenseSDPAForward(
+        at::GetMudnnHandle(), DenseWorkspace, &workspace,
+        a.batch, a.l, a.s, a.d, a.e, a.factor,
+        q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
+        bias.defined() ? bias.data_ptr<float>() : nullptr,
+        valid.defined() ? valid.data_ptr<bool>() : nullptr, is_causal,
+        keep.numel() ? keep.data_ptr<float>() : nullptr,
+        scratch.defined() ? scratch.data_ptr<float>() : nullptr,
+        prob.data_ptr<float>(), out.data_ptr<float>()) == MUDNN_STATUS_SUCCESS,
+        "muDNN dense attention forward failed");
+    return {out.to(_query.scalar_type()), prob, keep};
+  }
   const auto no_batch = (_query.dim() == 3);
   Proxy batch_q = AffineBatch(_query, no_batch);
   Proxy batch_k = AffineBatch(_key, no_batch);
@@ -456,6 +540,42 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> MuDNNMathSDPABwd(
     const std::optional<Tensor>& attn_mask,
     std::optional<double> scale) {
   const c10::musa::MUSAGuard device_guard(_query.device());
+  MathCheckTensorShapes(_query, _key, _value);
+  if (DenseMath(_query, _key, _value, attn_mask, _dropout_mask.numel() > 0)) {
+    DenseShape a(_query, _key, _value, scale);
+    TORCH_CHECK(_grad_output.sizes() == a.output &&
+        _attn_weights.sizes() == a.scores &&
+        (!_dropout_mask.numel() || _dropout_mask.sizes() == a.scores) &&
+        _grad_output.device() == _query.device() &&
+        _attn_weights.device() == _query.device() &&
+        _dropout_mask.device() == _query.device(), "Invalid saved SDPA tensors");
+    auto q = PackedFloat(_query);
+    auto k = PackedFloat(_key);
+    auto v = PackedFloat(_value);
+    auto grad = PackedFloat(_grad_output);
+    auto prob = _attn_weights.contiguous();
+    auto keep = _dropout_mask.contiguous();
+    auto dq = at::empty_like(q);
+    auto dk = at::empty_like(k);
+    auto dv = at::empty_like(v);
+    auto ds = at::empty_like(prob);
+    auto scratch = keep.numel() ? at::empty_like(prob) : Tensor();
+    auto workspace = at::empty({0}, q.options().dtype(kByte));
+    TORCH_CHECK(mudnnDenseSDPABackward(
+        at::GetMudnnHandle(), DenseWorkspace, &workspace,
+        a.batch, a.l, a.s, a.d, a.e, a.factor,
+        q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
+        prob.data_ptr<float>(), keep.numel() ? keep.data_ptr<float>() : nullptr,
+        grad.data_ptr<float>(), scratch.defined() ? scratch.data_ptr<float>() : nullptr,
+        ds.data_ptr<float>(), dq.data_ptr<float>(), dk.data_ptr<float>(),
+        dv.data_ptr<float>()) == MUDNN_STATUS_SUCCESS,
+        "muDNN dense attention backward failed");
+    Tensor dm;
+    if (attn_mask && attn_mask->requires_grad())
+      dm = ds.sum_to_size(attn_mask->sizes()).to(attn_mask->scalar_type());
+    return {dq.to(_query.scalar_type()), dk.to(_key.scalar_type()),
+            dv.to(_value.scalar_type()), dm};
+  }
 
   const auto no_batch = (_query.dim() == 3);
   Proxy batch_q = AffineBatch(_query, no_batch);
