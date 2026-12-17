@@ -453,6 +453,8 @@ Tensor& HistcOut(
   return result;
 }
 
+Tensor DeterministicBincount(const Tensor&, const Tensor&, int64_t);
+
 Tensor Bincount(
     const Tensor& self,
     const c10::optional<Tensor>& weights_opt,
@@ -461,6 +463,11 @@ Tensor Bincount(
   c10::MaybeOwned<Tensor> weights_maybe_owned =
       at::borrow_from_optional_tensor(weights_opt);
   const Tensor& weights = *weights_maybe_owned;
+
+  if (globalContext().deterministicAlgorithms() &&
+      !globalContext().deterministicAlgorithmsWarnOnly()) {
+    return DeterministicBincount(self, weights, minlength);
+  }
 
   // See Note [Writing Nondeterministic Operations]
   // Nondeterministic because of atomicAdd usage
